@@ -4,7 +4,7 @@ import fs from 'fs';
 import { createServer as createViteServer } from 'vite';
 import mssql from 'mssql';
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 const CONFIG_FILE = path.join(process.cwd(), 'applet_db_config.json');
 const SANDBOX_FILE = path.join(process.cwd(), 'local_sandbox_db.json');
 
@@ -137,6 +137,48 @@ async function startServer() {
         message: err.message || 'Unknown MSSQL link failure. Check host address or port accessibility.'
       });
     }
+  });
+
+  // API: Check database availability without downloading the full catalog
+  app.get('/api/db/status', async (_req, res) => {
+    const config = readDbConfig();
+    if (!config.enabled || !config.host) {
+      return res.json({ connected: false });
+    }
+
+    let pool: mssql.ConnectionPool | undefined;
+    let connected = false;
+    try {
+      pool = await new mssql.ConnectionPool({
+        server: config.host,
+        port: Number(config.port) || 1433,
+        database: config.database,
+        user: config.username,
+        password: config.password,
+        options: {
+          encrypt: true,
+          trustServerCertificate: true,
+          connectTimeout: 5000,
+        },
+      }).connect();
+      await pool.request().query('SELECT 1');
+      connected = true;
+    } catch (err) {
+      console.error('SQL Server Status Check Error:', err);
+    } finally {
+      if (pool) {
+        try {
+          await pool.close();
+        } catch (err) {
+          console.error('SQL Server Status Pool Close Error:', err);
+          connected = false;
+        }
+      }
+    }
+    if (connected) {
+      return res.json({ connected: true });
+    }
+    res.status(503).json({ connected: false });
   });
 
   // API: Execute SQL Initial Migration script
@@ -376,7 +418,15 @@ async function startServer() {
 
   // API Core: Sync batch save all (used when items are modified on UX)
   app.post('/api/sync/save-all', async (req, res) => {
-    const { dresses, clients, sales } = req.body;
+    const { dresses, clients, sales } = req.body || {};
+    if (!Array.isArray(dresses) || !Array.isArray(clients) || !Array.isArray(sales)) {
+      return res.status(400).json({
+        connected: false,
+        success: false,
+        message: 'Dresses, clients, and sales must all be arrays.',
+      });
+    }
+
     const config = readDbConfig();
 
     // Save to our Local Sandbox JSON always as backup
@@ -401,97 +451,113 @@ async function startServer() {
       };
 
       const pool = await mssql.connect(sqlConfig);
+      const transaction = new mssql.Transaction(pool);
+      try {
+        await transaction.begin();
+        // Keep the existing records intact unless the complete replacement succeeds.
+        await new mssql.Request(transaction).query('DELETE FROM Sales');
+        await new mssql.Request(transaction).query('DELETE FROM Clients');
+        await new mssql.Request(transaction).query('DELETE FROM Dresses');
 
-      // Save Dresses - truncate and sync values safely
-      await pool.request().query('DELETE FROM Dresses');
-      for (const d of dresses) {
-        const sizesStr = d.sizes || {};
-        await pool.request()
-          .input('id', mssql.VarChar, d.id)
-          .input('code', mssql.VarChar, d.code || '')
-          .input('brand', mssql.VarChar, d.brand || '')
-          .input('collection', mssql.VarChar, d.collection || '')
-          .input('color', mssql.VarChar, d.color || '')
-          .input('colors', mssql.VarChar, JSON.stringify(d.colors || []))
-          .input('image', mssql.VarChar, d.image || '')
-          .input('purchasePrice', mssql.Decimal, d.purchasePrice || 0)
-          .input('borderCost', mssql.Decimal, d.borderCost || 0)
-          .input('retailPrice', mssql.Decimal, d.retailPrice || 0)
-          .input('wholesalePrice', mssql.Decimal, d.wholesalePrice || 0)
-          .input('wholesaleMinQty', mssql.Int, d.wholesaleMinQty || 1)
-          .input('description', mssql.VarChar, d.description || '')
-          .input('totalStock', mssql.Int, d.totalStock || 0)
-          .input('status', mssql.VarChar, d.status || 'In Stock')
-          .input('isArchived', mssql.Bit, d.isArchived ? 1 : 0)
-          .input('s38', mssql.Int, Number(sizesStr['38']) || 0)
-          .input('s40', mssql.Int, Number(sizesStr['40']) || 0)
-          .input('s42', mssql.Int, Number(sizesStr['42']) || 0)
-          .input('s44', mssql.Int, Number(sizesStr['44']) || 0)
-          .input('s46', mssql.Int, Number(sizesStr['46']) || 0)
-          .input('s48', mssql.Int, Number(sizesStr['48']) || 0)
-          .input('s50', mssql.Int, Number(sizesStr['50']) || 0)
-          .input('createdAt', mssql.VarChar, d.createdAt || '')
-          .query(`
-            INSERT INTO Dresses (
-              id, code, brand, collection, color, colors, image, purchasePrice, borderCost,
-              retailPrice, wholesalePrice, wholesaleMinQty, description, totalStock, status, isArchived,
-              sizes_38, sizes_40, sizes_42, sizes_44, sizes_46, sizes_48, sizes_50, createdAt
-            ) VALUES (
-              @id, @code, @brand, @collection, @color, @colors, @image, @purchasePrice, @borderCost,
-              @retailPrice, @wholesalePrice, @wholesaleMinQty, @description, @totalStock, @status, @isArchived,
-              @s38, @s40, @s42, @s44, @s46, @s48, @s50, @createdAt
-            )
-          `);
+        for (const d of dresses) {
+          const sizesStr = d.sizes || {};
+          await new mssql.Request(transaction)
+            .input('id', mssql.NVarChar, d.id)
+            .input('code', mssql.NVarChar, d.code || '')
+            .input('brand', mssql.NVarChar, d.brand || '')
+            .input('collection', mssql.NVarChar, d.collection || '')
+            .input('color', mssql.NVarChar, d.color || '')
+            .input('colors', mssql.NVarChar(mssql.MAX), JSON.stringify(d.colors || []))
+            .input('image', mssql.NVarChar(mssql.MAX), d.image || '')
+            .input('purchasePrice', mssql.Decimal, d.purchasePrice || 0)
+            .input('borderCost', mssql.Decimal, d.borderCost || 0)
+            .input('retailPrice', mssql.Decimal, d.retailPrice || 0)
+            .input('wholesalePrice', mssql.Decimal, d.wholesalePrice || 0)
+            .input('wholesaleMinQty', mssql.Int, d.wholesaleMinQty || 1)
+            .input('description', mssql.NVarChar(mssql.MAX), d.description || '')
+            .input('totalStock', mssql.Int, d.totalStock || 0)
+            .input('status', mssql.NVarChar, d.status || 'In Stock')
+            .input('isArchived', mssql.Bit, d.isArchived ? 1 : 0)
+            .input('s38', mssql.Int, Number(sizesStr['38']) || 0)
+            .input('s40', mssql.Int, Number(sizesStr['40']) || 0)
+            .input('s42', mssql.Int, Number(sizesStr['42']) || 0)
+            .input('s44', mssql.Int, Number(sizesStr['44']) || 0)
+            .input('s46', mssql.Int, Number(sizesStr['46']) || 0)
+            .input('s48', mssql.Int, Number(sizesStr['48']) || 0)
+            .input('s50', mssql.Int, Number(sizesStr['50']) || 0)
+            .input('createdAt', mssql.NVarChar, d.createdAt || '')
+            .query(`
+              INSERT INTO Dresses (
+                id, code, brand, collection, color, colors, image, purchasePrice, borderCost,
+                retailPrice, wholesalePrice, wholesaleMinQty, description, totalStock, status, isArchived,
+                sizes_38, sizes_40, sizes_42, sizes_44, sizes_46, sizes_48, sizes_50, createdAt
+              ) VALUES (
+                @id, @code, @brand, @collection, @color, @colors, @image, @purchasePrice, @borderCost,
+                @retailPrice, @wholesalePrice, @wholesaleMinQty, @description, @totalStock, @status, @isArchived,
+                @s38, @s40, @s42, @s44, @s46, @s48, @s50, @createdAt
+              )
+            `);
+        }
+
+        for (const c of clients) {
+          await new mssql.Request(transaction)
+            .input('id', mssql.NVarChar, c.id)
+            .input('name', mssql.NVarChar, c.name || '')
+            .input('handle', mssql.NVarChar, c.handle || '')
+            .input('phone', mssql.NVarChar, c.phone || '')
+            .input('type', mssql.NVarChar, c.type || 'individual')
+            .input('company', mssql.NVarChar, c.company || '')
+            .input('email', mssql.NVarChar, c.email || '')
+            .query(`
+              INSERT INTO Clients (id, name, handle, phone, type, company, email)
+              VALUES (@id, @name, @handle, @phone, @type, @company, @email)
+            `);
+        }
+
+        for (const s of sales) {
+          await new mssql.Request(transaction)
+            .input('id', mssql.NVarChar, s.id)
+            .input('clientId', mssql.NVarChar, s.clientId || '')
+            .input('clientName', mssql.NVarChar, s.clientName || '')
+            .input('clientHandle', mssql.NVarChar, s.clientHandle || '')
+            .input('date', mssql.NVarChar, s.date || '')
+            .input('dressId', mssql.NVarChar, s.dressId || '')
+            .input('dressCode', mssql.NVarChar, s.dressCode || '')
+            .input('sizeSelected', mssql.NVarChar, s.sizeSelected || '40')
+            .input('quantity', mssql.Int, s.quantity || 1)
+            .input('unitPrice', mssql.Decimal, s.unitPrice || s.totalPrice || 0)
+            .input('totalPrice', mssql.Decimal, s.totalPrice || 0)
+            .input('isOnlineOrder', mssql.Bit, s.isOnlineOrder ? 1 : 0)
+            .input('orderSource', mssql.NVarChar, s.orderSource || 'In-Store')
+            .input('status', mssql.NVarChar, s.status || 'Completed')
+            .input('items', mssql.NVarChar(mssql.MAX), JSON.stringify(s.items || []))
+            .query(`
+              INSERT INTO Sales (
+                id, clientId, clientName, clientHandle, date, dressId, dressCode, sizeSelected,
+                quantity, unitPrice, totalPrice, isOnlineOrder, orderSource, status, items
+              ) VALUES (
+                @id, @clientId, @clientName, @clientHandle, @date, @dressId, @dressCode, @sizeSelected,
+                @quantity, @unitPrice, @totalPrice, @isOnlineOrder, @orderSource, @status, @items
+              )
+            `);
+        }
+
+        await transaction.commit();
+      } catch (err) {
+        try {
+          await transaction.rollback();
+        } catch (rollbackError) {
+          console.error('SQL Sync Rollback Failure:', rollbackError);
+        }
+        throw err;
+      } finally {
+        try {
+          await pool.close();
+        } catch (closeError) {
+          console.error('SQL Sync Pool Close Failure:', closeError);
+        }
       }
 
-      // Save Clients
-      await pool.request().query('DELETE FROM Clients');
-      for (const c of clients) {
-        await pool.request()
-          .input('id', mssql.VarChar, c.id)
-          .input('name', mssql.VarChar, c.name || '')
-          .input('handle', mssql.VarChar, c.handle || '')
-          .input('phone', mssql.VarChar, c.phone || '')
-          .input('type', mssql.VarChar, c.type || 'individual')
-          .input('company', mssql.VarChar, c.company || '')
-          .input('email', mssql.VarChar, c.email || '')
-          .query(`
-            INSERT INTO Clients (id, name, handle, phone, type, company, email)
-            VALUES (@id, @name, @handle, @phone, @type, @company, @email)
-          `);
-      }
-
-      // Save Sales
-      await pool.request().query('DELETE FROM Sales');
-      for (const s of sales) {
-        await pool.request()
-          .input('id', mssql.VarChar, s.id)
-          .input('clientId', mssql.VarChar, s.clientId || '')
-          .input('clientName', mssql.VarChar, s.clientName || '')
-          .input('clientHandle', mssql.VarChar, s.clientHandle || '')
-          .input('date', mssql.VarChar, s.date || '')
-          .input('dressId', mssql.VarChar, s.dressId || '')
-          .input('dressCode', mssql.VarChar, s.dressCode || '')
-          .input('sizeSelected', mssql.VarChar, s.sizeSelected || '40')
-          .input('quantity', mssql.Int, s.quantity || 1)
-          .input('unitPrice', mssql.Decimal, s.unitPrice || s.totalPrice || 0)
-          .input('totalPrice', mssql.Decimal, s.totalPrice || 0)
-          .input('isOnlineOrder', mssql.Bit, s.isOnlineOrder ? 1 : 0)
-          .input('orderSource', mssql.VarChar, s.orderSource || 'In-Store')
-          .input('status', mssql.VarChar, s.status || 'Completed')
-          .input('items', mssql.VarChar, JSON.stringify(s.items || []))
-          .query(`
-            INSERT INTO Sales (
-              id, clientId, clientName, clientHandle, date, dressId, dressCode, sizeSelected,
-              quantity, unitPrice, totalPrice, isOnlineOrder, orderSource, status, items
-            ) VALUES (
-              @id, @clientId, @clientName, @clientHandle, @date, @dressId, @dressCode, @sizeSelected,
-              @quantity, @unitPrice, @totalPrice, @isOnlineOrder, @orderSource, @status, @items
-            )
-          `);
-      }
-
-      await pool.close();
       res.json({ connected: true, success: true, message: 'All luxury catalog records synced successfully to active SQL Server Database!' });
     } catch (err: any) {
       console.error('SQL Sync Save Failure:', err);
