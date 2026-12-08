@@ -43,11 +43,14 @@ export function Sidebar({
     provider: 'local_file'
   });
 
-  // Periodically check local backend database state for interactive representation in sidebar
+  // Check database availability without downloading every catalog record.
   useEffect(() => {
     const fetchStatus = async () => {
       try {
-        const res = await fetch('/api/sync/fetch-all');
+        const res = await fetch('/api/db/status');
+        if (!res.ok) {
+          throw new Error(`Database status check failed with status ${res.status}`);
+        }
         const data = await res.json();
         setDbStatus({
           connected: !!data.connected,
@@ -55,12 +58,13 @@ export function Sidebar({
         });
       } catch (err) {
         console.error('Sidebar database check failed:', err);
+        setDbStatus({ connected: false, provider: 'local_file' });
       }
     };
     fetchStatus();
     const interval = setInterval(fetchStatus, 15000); // 15s checks
     return () => clearInterval(interval);
-  }, [currentView]);
+  }, []);
 
   const handleBrandClick = (brandName: string) => {
     setSelectedBrand(brandName);

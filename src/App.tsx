@@ -138,27 +138,35 @@ export default function App() {
   const [isBrandManagerModalOpen, setIsBrandManagerModalOpen] = useState(false);
   const [selectedDressForAlertWhatsApp, setSelectedDressForAlertWhatsApp] = useState<Dress | null>(null);
 
-  // Database status indicators
-  const [dbConnected, setDbConnected] = useState(false);
-  const [dbError, setDbError] = useState<string | null>(null);
+  const [isInitialSyncComplete, setIsInitialSyncComplete] = useState(false);
 
   // Backend Sync Puller on boot
   useEffect(() => {
     fetch('/api/sync/fetch-all')
-      .then(res => res.json())
-      .then(data => {
-        setDbConnected(!!data.connected);
-        if (data.error) {
-          setDbError(data.error);
+      .then(res => {
+        if (!res.ok) {
+          throw new Error(`Initial sync failed with status ${res.status}`);
         }
-        if (data.dresses && data.dresses.length > 0) {
+        return res.json();
+      })
+      .then(data => {
+        if (!Array.isArray(data.dresses) || !Array.isArray(data.clients) || !Array.isArray(data.sales)) {
+          throw new Error('Initial sync returned an invalid data shape.');
+        }
+        if (data.error) {
+          console.error('Core sync retrieval error:', data.error);
+        }
+        if (data.connected || data.dresses.length > 0) {
           setDresses(data.dresses);
         }
-        if (data.clients && data.clients.length > 0) {
+        if (data.connected || data.clients.length > 0) {
           setClients(data.clients);
         }
-        if (data.sales && data.sales.length > 0) {
+        if (data.connected || data.sales.length > 0) {
           setSales(data.sales);
+        }
+        if (!data.error) {
+          setIsInitialSyncComplete(true);
         }
       })
       .catch(err => {
@@ -186,19 +194,26 @@ export default function App() {
   useEffect(() => {
     const pushToBackend = async () => {
       try {
-        await fetch('/api/sync/save-all', {
+        const response = await fetch('/api/sync/save-all', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ dresses, clients, sales })
         });
+        if (!response.ok) {
+          throw new Error(`Backend sync failed with status ${response.status}`);
+        }
+        const result = await response.json();
+        if (result.success === false) {
+          throw new Error(result.message || 'Backend sync was not successful.');
+        }
       } catch (err) {
         console.error('Core sync push fault:', err);
       }
     };
-    if (dresses.length > 0) {
+    if (isInitialSyncComplete) {
       pushToBackend();
     }
-  }, [dressesStr, clientsStr, salesStr]);
+  }, [dressesStr, clientsStr, salesStr, isInitialSyncComplete]);
 
   const brandsStr = JSON.stringify(brands);
   useEffect(() => {

@@ -163,7 +163,6 @@ export function SalesView({
   const filteredSales = sales.filter(s => {
     // 1. Placement segment filter
     if (activeFilter === 'instagram' && s.orderSource !== 'Instagram') return false;
-    if (activeFilter === 'whatsapp' && s.orderSource !== 'WhatsApp') return false;
     if (activeFilter === 'wholesale' && s.orderSource !== 'Wholesale Portal') return false;
     if (activeFilter === 'instore' && s.orderSource !== 'In-Store') return false;
 

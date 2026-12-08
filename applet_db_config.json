@@ -1,9 +1,0 @@
-{
-  "host": "127.0.0.1",
-  "port": 1433,
-  "database": "AureliaDB",
-  "username": "sa",
-  "password": "",
-  "dialect": "mssql",
-  "enabled": false
-}
